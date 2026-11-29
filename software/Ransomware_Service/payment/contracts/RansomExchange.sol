@@ -24,10 +24,10 @@ pragma solidity 0.8.20;
  * work the original attackers did by hand.
  */
 contract RansomExchange {
-    /// Fixed lab ransom: 1 lab ETH per victim. The ChainSeed deployment
-    /// utility cannot pass constructor arguments, so the price is a
-    /// contract constant; the enforcement itself stays in registerVictim.
-    uint256 public constant RANSOM_WEI = 1 ether;
+    /// The ransom, in wei. It is set once, when the contract is put on the
+    /// chain: the case says how much, and the build hands it to the
+    /// deployment. The enforcement itself stays in registerVictim.
+    uint256 public RANSOM_WEI;
 
     struct Request {
         address victim;      // msg.sender that registered and paid
@@ -56,8 +56,12 @@ contract RansomExchange {
      * The deployer becomes the attacker. In the lab the utility server's
      * funding account deploys this contract, so that account is designated
      * the attacker address on-chain.
+     *
+     * @param ransomWei what each victim has to pay, in wei.
      */
-    constructor() {
+    constructor(uint256 ransomWei) {
+        require(ransomWei > 0, "the ransom is above zero");
+        RANSOM_WEI = ransomWei;
         attacker = msg.sender;
     }
 

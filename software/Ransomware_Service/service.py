@@ -12,7 +12,7 @@ What this puts into the emulation:
 
   - at build time, the payment machines where the case says: three chain
     nodes, a faucet, and a utility server that deploys the RansomExchange
-    contract (see payment/);
+    contract with the case's ransom as its price (see payment/);
   - at build time, the operator's tools on the machine the case names. The
     operator's key pair is created when that machine boots, and a command
     answers paid requests;
@@ -30,7 +30,7 @@ from software.Core import label
 from software.Core.files import HOME, add_command, place_files
 from software.Core.label import Payload, new_label
 
-from .payment import PaymentChain
+from .payment import DEFAULT_PRICE_ETH, PaymentChain
 
 # Only the light module of the payload's half is used here: where it keeps
 # its files. The payload's own code needs libraries that exist on machines,
@@ -48,24 +48,17 @@ NEEDS = {
     "build": ["pip3 install --break-system-packages eth-account==0.13.7"],
 }
 
-#: The price the shipped contract is built for: its price is a constant in
-#: the contract, because chain-seed's deployment cannot pass arguments.
-CONTRACT_PRICE_ETH = 1
-
-
 class Ransomware(PaymentChain):
     """The ransomware as a seedemu service: its payment chain, its operator's tools, and its payload."""
 
     def __init__(self, documents: str = DOCUMENTS, suffix: str = ".WNCRY",
-                 note: str = None, price_eth: int = CONTRACT_PRICE_ETH):
-        super().__init__()
+                 note: str = None, price_eth: int = DEFAULT_PRICE_ETH):
+        if not isinstance(price_eth, int) or price_eth < 1:
+            raise ValueError(
+                "the ransom is a whole number of ETH and at least 1, not {!r}".format(price_eth))
         if not suffix.startswith("."):
             raise ValueError(f"'{suffix}' is not a file suffix like '.WNCRY'")
-        if price_eth != CONTRACT_PRICE_ETH:
-            raise ValueError(
-                "the shipped RansomExchange contract is built for a price of {} ETH (its price is "
-                "a constant in the contract), so price_eth={} would make every payment revert".format(
-                    CONTRACT_PRICE_ETH, price_eth))
+        super().__init__(price_eth)
         self._operator = None
         self._payload = Payload(RUNTIME_DIR, new_label(
             name="ransomware",

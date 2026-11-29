@@ -13,6 +13,7 @@ emulation is compiled with seedemu's plain Docker compiler.
 """
 
 import json
+import re
 from pathlib import Path
 
 from chainseed.services.ethereum import ConsensusMechanism, EthereumService
@@ -22,6 +23,8 @@ from seedemu.core import Action, Binding, Filter
 CONTRACTS = Path(__file__).resolve().parent / "contracts"
 
 CONTRACT_NAME = "RansomExchange"
+#: The ransom, unless a case says otherwise: one lab ETH.
+DEFAULT_PRICE_ETH = 1
 CHAIN_ID = 18000
 RPC_PORT = 8545
 UTILITY_PORT = 8080
@@ -54,19 +57,10 @@ def reuseOrCreateAccount():
 
 
 def _adjust_chainseed_templates():
-    """Two small corrections to chain-seed's utility server scripts.
-
-    - The contract needs more deployment gas than chain-seed's pinned
-      2,000,000; without it the deployment dies silently.
-    - Reuse an account that is already there instead of making a new one.
-    """
+    """One small correction to chain-seed's utility server script: reuse an
+    account that is already there instead of making a new one."""
     from chainseed.services.ethereum.EthTemplates import UtilityServerFileTemplates
 
-    deploy = UtilityServerFileTemplates["deploy_contract"]
-    if "'gas': 2000000" in deploy:
-        UtilityServerFileTemplates["deploy_contract"] = deploy.replace(
-            "'gas': 2000000", "'gas': 4500000"
-        )
     fund = UtilityServerFileTemplates["fund_account"]
     if "reuseOrCreateAccount" not in fund:
         changed = fund.replace("def createAccount():", _REUSE_ACCOUNT + "def createAccount():")
@@ -85,6 +79,30 @@ def _adjust_chainseed_templates():
 _adjust_chainseed_templates()
 
 
+#: How chain-seed's utility server puts a contract on the chain. The call
+#: passes nothing to the contract's constructor, so the price goes between
+#: the brackets here.
+_CONSTRUCTOR = re.compile(r"contract\.constructor\([^)]*\)")
+
+
+def _give_the_constructor(wei: int) -> None:
+    """Hand the ransom to the contract's constructor, through chain-seed's deploy script.
+
+    The script is a template: chainseed reads it when it is imported and
+    writes it onto the utility server when the lab renders. Changing it in
+    between is enough, and no file of chain-seed is touched.
+    """
+    from chainseed.services.ethereum.EthTemplates import UtilityServerFileTemplates
+
+    deploy = UtilityServerFileTemplates["deploy_contract"]
+    if not _CONSTRUCTOR.search(deploy):
+        raise RuntimeError(
+            "chain-seed's deploy_contract.py changed; the constructor can no longer be given its price"
+        )
+    UtilityServerFileTemplates["deploy_contract"] = _CONSTRUCTOR.sub(
+        "contract.constructor({})".format(wei), deploy)
+
+
 def new_chain_account() -> dict:
     """A fresh account for the lab: the one that deploys the ransom contract."""
     account = Account.create()
@@ -98,9 +116,12 @@ def address_of(node) -> str:
 class PaymentChain(EthereumService):
     """The payment chain as a seedemu service. The ransomware service is built on it."""
 
-    def __init__(self):
+    def __init__(self, price_eth: int = DEFAULT_PRICE_ETH):
         super().__init__()
         self.chain_id = CHAIN_ID
+        #: What a victim pays, in wei. The contract takes it when it is put on the chain.
+        self.price_wei = price_eth * 10**18
+        _give_the_constructor(self.price_wei)
         #: The contract's deployer is its "attacker". The utility server and the
         #: operator's machine get this key; it is never shipped in a worm.
         self.chain_key = new_chain_account()

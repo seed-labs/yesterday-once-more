@@ -22,7 +22,7 @@ from software.Ransomware_Service.payment import MACHINES, PaymentChain, chain as
 ASN = 180
 
 
-def build():
+def build(price_eth=1):
     """A lab with one victim and the payment chain, rendered."""
     emu, base = Emulator(), Base()
     asn = base.createAutonomousSystem(ASN)
@@ -31,7 +31,7 @@ def build():
     asn.createHost("victim1").joinNetwork("net0")
     emu.addLayer(base)
     emu.addLayer(Routing())
-    payment_chain = PaymentChain()
+    payment_chain = PaymentChain(price_eth)
     emu.addLayer(payment_chain)
     payment_chain.installIn(asn, "net0", emu)
     emu.render()
@@ -84,7 +84,7 @@ def test_the_contract_s_deployer_is_the_account_on_the_utility_server():
     assert Account.from_key(account["private_key"]).address == account["address"]  # and the key fits
     assert "def reuseOrCreateAccount():" in files["/utility_server/fund_account.py"]
     assert "= reuseOrCreateAccount()" in files["/utility_server/fund_account.py"]
-    assert "'gas': 4500000" in files["/utility_server/deploy_contract.py"]
+    assert "contract.constructor({})".format(10**18) in files["/utility_server/deploy_contract.py"]
     assert files["/utility_server/contracts/RansomExchange.bin"].strip()      # the compiled contract is there
 
 
@@ -96,7 +96,21 @@ def test_the_patch_to_chainseed_is_safe_to_apply_more_than_once():
     assert "account_address, private_key = createAccount()" not in fund
     payment._adjust_chainseed_templates()
     assert UtilityServerFileTemplates["fund_account"] == fund
-    assert "'gas': 4500000" in UtilityServerFileTemplates["deploy_contract"]
+
+
+def test_the_price_is_given_to_the_contract_s_constructor():
+    """Whatever the case asks, that is what the contract is put on the chain with."""
+    for price in (3, 1):
+        emu, _, chain = build(price_eth=price)
+        files = node_files(emu.getBindingFor("ransom-utility"))
+        deploy = files["/utility_server/deploy_contract.py"]
+        assert chain.price_wei == price * 10**18
+        assert "contract.constructor({})".format(price * 10**18) in deploy
+        assert deploy.count("contract.constructor(") == 1            # a second lab replaces, it never adds
+        # The ABI keeps the constructor's entry: without it, web3 drops the argument in silence.
+        abi = json.loads(files["/utility_server/contracts/RansomExchange.abi"])
+        (constructor,) = [item for item in abi if item["type"] == "constructor"]
+        assert [argument["type"] for argument in constructor["inputs"]] == ["uint256"]
 
 
 def test_a_chain_without_payment_machines_is_simply_empty():
@@ -248,7 +262,7 @@ def test_the_lab_compiles_with_seedemu_s_plain_docker_compiler(tmp_path):
 
     # And what the utility server starts with, as compiled:
     utility = out / "hnode_{}_ransom-utility".format(ASN)
-    assert "'gas': 4500000" in staged(utility, "/utility_server/deploy_contract.py")
+    assert "contract.constructor({})".format(10**18) in staged(utility, "/utility_server/deploy_contract.py")
     assert "reuseOrCreateAccount()" in staged(utility, "/utility_server/fund_account.py")
     assert json.loads(staged(utility, "/utility_server/account.json")) == chain.chain_key
     assert staged(utility, "/utility_server/contracts/RansomExchange.abi").strip()

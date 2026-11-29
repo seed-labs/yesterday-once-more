@@ -78,8 +78,10 @@ The account that deploys the contract is the only one the contract lets
 answer requests. It is made when the emulation is built and handed to the
 utility server and to the operator automatically; nobody copies it by hand.
 
-The price is 1 ETH. It is a constant of the contract, because chain-seed
-cannot pass arguments to a contract it deploys, so `price_eth` must be 1.
+The price is what the case passes in `price_eth`, a whole number of ETH
+(1 if it says nothing). The contract takes it when it is put on the chain:
+our build hands it to chain-seed's deploy script, which passes nothing to a
+constructor by itself.
 
 ## The menu
 

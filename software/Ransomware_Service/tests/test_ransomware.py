@@ -397,7 +397,7 @@ def test_a_victim_is_named_by_its_address():
 
 # ---- the installer, on a real emulator ----
 
-def build(paid=True, operator_machine="patient-zero", before=None):
+def build(paid=True, operator_machine="patient-zero", before=None, price_eth=1):
     """A lab with a victim and the operator's machine, plus the ransomware piece."""
     from seedemu.core import Emulator
     from seedemu.layers import Base, Routing
@@ -409,7 +409,7 @@ def build(paid=True, operator_machine="patient-zero", before=None):
     hosts = {name: asn.createHost(name).joinNetwork("net0") for name in ("victim1", "patient-zero")}
     emu.addLayer(base)
     emu.addLayer(Routing())
-    ransom = Ransomware()
+    ransom = Ransomware(price_eth=price_eth)
     if paid:
         ransom.paymentIn(asn, "net0", emu=emu)
     if operator_machine:
@@ -490,6 +490,16 @@ def test_nobody_types_an_address_and_the_private_key_stays_home():
                      "ransom-chain-2": False, "ransom-faucet": False}
 
 
+def test_the_case_decides_the_ransom():
+    """The price travels from the case to the victims' label and to the contract."""
+    emu, _, _, ransom = build(price_eth=3)
+    emu.render()
+    settings = ransom.payload().label["settings"]
+    assert (settings["price_eth"], settings["payment"]["ransom_wei"]) == (3, 3 * 10**18)
+    utility = texts(emu.getBindingFor("ransom-utility"))
+    assert "contract.constructor(3000000000000000000)" in utility["/utility_server/deploy_contract.py"]
+
+
 def test_a_name_needs_the_network_and_must_exist():
     _, asn, _, _ = build()
     with pytest.raises(ValueError, match="pass the network"):
@@ -509,7 +519,7 @@ def test_without_payment_the_label_has_no_payment_and_nobody_waits_for_a_chain()
     assert "/opt/yom/ransom/chain.json" not in texts(hosts["patient-zero"])   # nothing to talk to
 
 
-@pytest.mark.parametrize("what", [{"price_eth": 2}, {"price_eth": 0}, {"suffix": "WNCRY"}, {"suffix": ""}])
+@pytest.mark.parametrize("what", [{"price_eth": 0}, {"price_eth": 2.5}, {"suffix": "WNCRY"}, {"suffix": ""}])
 def test_the_piece_refuses_what_cannot_work(what):
     with pytest.raises(ValueError):
         Ransomware(**what)
