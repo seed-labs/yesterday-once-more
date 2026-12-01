@@ -14,22 +14,27 @@ documents identical to the originals.
 import argparse
 import io
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
 
 HERE = Path(__file__).resolve().parent
 
-VICTIMS = ["victim1", "victim2", "victim3"]
 DOCUMENTS = "/home/seed/Documents"
 SUFFIX = ".WNCRY"
 NOTE = "READ_ME.txt"
-ASN = 180
+
+#: The victims are the machines docker compose calls host_N; the attacker and
+#: the helpers have names of their own.
+VICTIM = re.compile(r"^    (hnode_(\d+)_host_(\d+)):$", re.M)
 
 
-def service_of(victim: str) -> str:
-    """The name docker compose knows a machine by."""
-    return "hnode_{}_{}".format(ASN, victim)
+def victims_in(compose_file: Path) -> list:
+    """The names docker compose knows the victims by, in the order of the lab."""
+    found = [(int(asn), int(index), service) for service, asn, index
+             in VICTIM.findall(compose_file.read_text(encoding="utf-8"))]
+    return [service for _, _, service in sorted(found)]
 
 
 def unpack(listing: bytes) -> dict:
@@ -99,17 +104,19 @@ def main(argv=None) -> int:
     originals = {path.name: path.read_bytes() for path in sorted((HERE / "documents").iterdir())
                  if path.is_file()}
     states = []
-    for victim in VICTIMS:
+    for victim in victims_in(compose_file):
         try:
-            found = compare(read_folder(compose_file, service_of(victim)), originals)
+            found = compare(read_folder(compose_file, victim), originals)
         except subprocess.CalledProcessError as error:
             print("{}: not reachable. Is the lab up? ({})".format(victim, error.stderr.decode().strip()))
             states.append("UNREACHABLE")
             continue
         print(report(victim, found, len(originals)))
         states.append(found["state"])
-    if all(state == "RESTORED" for state in states):
-        print("\nThe story is complete: every victim got its documents back.")
+    counted = {state: states.count(state) for state in sorted(set(states))}
+    print("\n" + ", ".join("{} {}".format(number, state) for state, number in counted.items()))
+    if states and all(state == "RESTORED" for state in states):
+        print("The story is complete: every victim got its documents back.")
         return 0
     print("\nThe story is not complete yet.")
     return 1
