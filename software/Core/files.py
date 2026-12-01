@@ -1,4 +1,4 @@
-"""Putting files and one-word commands onto machines at build time.
+"""Putting files, one-word commands and build steps onto machines at build time.
 
 The pieces use this to place their code on machines; the cases use it to
 place the files of their story. It runs on the machine that builds the
@@ -69,3 +69,15 @@ def add_command(node, name: str, package: str) -> None:
     )
     node.addSoftware("python3")
     node.appendStartCommand("chmod +x /usr/local/bin/{}".format(name))
+
+
+def add_build_command(node, command: str) -> None:
+    """Add a build step to a machine, once. It becomes a `RUN` line in its Dockerfile.
+
+    Several pieces may need the same step on the same machine (one pip
+    package, for the ransomware's tools and for the worm's payload). A line
+    twice only makes the build slower, so a step that is already there is
+    left as it is.
+    """
+    if command not in node.getBuildCommands():
+        node.addBuildCommand(command)

@@ -27,7 +27,7 @@ import json
 from pathlib import Path
 
 from software.Core import label
-from software.Core.files import HOME, add_command, place_files
+from software.Core.files import HOME, add_build_command, add_command, place_files
 from software.Core.label import Payload, new_label
 
 from .payment import DEFAULT_PRICE_ETH, PaymentChain
@@ -102,7 +102,7 @@ class Ransomware(PaymentChain):
         for package in NEEDS["software"]:
             node.addSoftware(package)
         for command in NEEDS["build"]:
-            node.addBuildCommand(command)
+            add_build_command(node, command)
         # The account that deployed the contract is the contract's "attacker".
         node.setFile(str(paths.CHAIN_KEY), json.dumps(self.chain_key, indent=2) + "\n")
         node.appendStartCommand("ransom init")
