@@ -103,7 +103,7 @@ Without a payment chain, the payment screens are hidden.
 | operator machine | `ransom withdraw` | takes the collected ransoms out of the contract |
 | operator machine | `ransom status` | one look at the chain and the account |
 | victim | `ransom` | opens the menu |
-| victim | `ransom decrypt` | paste the granted key, get the documents back |
+| victim | `ransom decrypt` or `ransom decrypt --key KEY` | the granted key brings the documents back |
 | victim | `ransom status` | one look at this machine |
 
 `ransom reply --request FILE` is the manual path for a lab without the chain

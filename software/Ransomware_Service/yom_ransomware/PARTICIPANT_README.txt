@@ -23,8 +23,7 @@ From the home screen:
 
   [3] SEED Exchange is where you buy lab ETH to pay the ransom. Choose a
       preset amount or a custom amount (1-5 lab ETH); the order is settled on
-      the lab's private chain. Command-line users can fund manually — see the lab
-      runbook instead of this menu.
+      the lab's private chain.
 
   [5] Document recovery runs the enforced exchange: it registers your request
       on-chain with the exact ransom payment (the RansomExchange contract

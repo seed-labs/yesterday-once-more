@@ -633,6 +633,17 @@ def test_the_decryptor_banner_and_the_refusals_match_the_earlier_case(machine, m
     assert command.decrypt(key) == len(DOCUMENTS)
 
 
+def test_a_wrong_line_for_decrypt_says_how_to_write_it(capsys):
+    """`ransom decrypt --key` with nothing after it used to end in a Python error."""
+    from software.Ransomware_Service.yom_ransomware import __main__ as command
+
+    for line in (["decrypt", "--key"], ["decrypt", "--bogus"]):
+        with pytest.raises(SystemExit) as stopped:
+            command.main(line)
+        assert stopped.value.code == 2
+    assert "usage: ransom decrypt [-h] [--key KEY]" in capsys.readouterr().err
+
+
 def test_status_is_one_look_at_the_machine_and_moves_no_money(machine, capsys):
     lock(machine)
     capsys.readouterr()

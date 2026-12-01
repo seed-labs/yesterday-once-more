@@ -6,6 +6,7 @@ behind.
 """
 
 from pathlib import Path
+import argparse
 import sys
 
 from . import operator, paths, victim
@@ -17,7 +18,7 @@ what the worm runs on each machine it reaches:
 
 on a locked machine (what the worm leaves behind):
     ransom                  open the participant menu
-    ransom decrypt          paste the granted key and get the documents back
+    ransom decrypt [--key KEY]   paste the granted key and get the documents back
     ransom status           one look at this machine
 
 on the operator's machine:
@@ -75,8 +76,11 @@ def main(argv) -> int:
         return 0
 
     if command == "decrypt":
-        key = rest[rest.index("--key") + 1] if "--key" in rest else None
-        decrypt(key)
+        # Read the way the operator's tools read theirs: a wrong line says how
+        # to write it, instead of ending in a Python error.
+        parser = argparse.ArgumentParser(prog="ransom decrypt", description="paste the granted key and get the documents back")
+        parser.add_argument("--key", help="the key exactly as printed; asked for when not given")
+        decrypt(parser.parse_args(rest).key)
         return 0
 
     if command == "status":
