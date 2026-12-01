@@ -2,15 +2,23 @@
 
     worm = Worm(exploit=bof.exploit(), payload=ransom.payload(),
                 control=switch.reader())
+    worm.scan(lab.victim_networks)         # where it looks for victims
     emu.addLayer(worm)
     worm.launchFrom("patient-zero")
 
 This half looks at the rest of the emulation and fills in what a case
 should not have to type:
 
-  - who to attack: every machine that is marked with the exploit's
-    vulnerability (the marks are read through Core);
+  - where to look for victims: the networks the case names are read off
+    the emulation and written into the worm's settings as address ranges.
+    The worm then invents addresses, pings them and attacks whatever
+    answers, the way real worms did; no list of machines is written anywhere;
   - what every reached machine needs to run the bundle and the payload.
+
+A case that wants the worm to attack a fixed list gives
+`scanner=ShuffleScanner(...)`. An empty list is then filled with every
+machine marked with the exploit's vulnerability (the marks are read
+through Core).
 
 It then puts the worm on patient zero only: its own code, the code of the
 parts, the payload's folder with its label, the settings file, and the
@@ -27,12 +35,13 @@ import json
 from pathlib import Path
 
 from seedemu.core import Server, Service
+from seedemu.core.enums import NodeRole
 
 from software.Core import label
-from software.Core.files import HOME, add_command, place_files
+from software.Core.files import HOME, add_build_command, add_command, place_files
 from software.Core.marks import marked_hosts
 
-from .yom_worm.builtin import ShuffleScanner
+from .yom_worm.builtin import RandomScanner, ShuffleScanner
 from .yom_worm.spec import Pace, SLOTS, describe
 
 RUNTIME_DIR = Path(__file__).resolve().parent / "yom_worm"
@@ -75,7 +84,11 @@ class Worm(Service):
         super().__init__()
         if exploit is None:
             raise ValueError("a worm needs an exploit: how it gets in (for example bof.exploit())")
-        self.scanner = scanner if scanner is not None else ShuffleScanner()
+        #: Who to attack. By default the worm finds its victims itself, inside
+        #: the networks the case names with scan(); the other scanner, a fixed
+        #: list, is ShuffleScanner. Both are in yom_worm/builtin.py.
+        self.scanner = scanner if scanner is not None else RandomScanner()
+        self.networks = []                 # for the random scanner: set by scan()
         self.exploit = exploit
         self.payload = payload              # a folder plus a label (Core's Payload), or nothing
         self.control = control              # None: only the time limit can stop it
@@ -87,6 +100,32 @@ class Worm(Service):
         if payload is not None and not (hasattr(payload, "folder") and hasattr(payload, "label")):
             raise TypeError("a payload is a folder plus a label (Core's Payload)")
         self.addDependency("Base", False, False)
+
+    def scan(self, networks):
+        """Where the worm looks for victims: the networks a case made.
+
+        The worm invents addresses inside these networks, pings them, and
+        attacks whatever answers. Their addresses are read off the emulation
+        when it renders, so a case never types one.
+
+            worm.scan([as150.getNetwork("net0"), as151.getNetwork("net0")])
+
+        Every machine in these networks gets what a reached machine needs
+        (Python, and whatever the payload asks for): any of them may be the
+        next one the worm breaks into.
+        """
+        if not isinstance(self.scanner, RandomScanner):
+            raise TypeError(
+                "worm.scan(...) says where the worm invents addresses, but this worm's scanner "
+                "is a {}, which attacks a list.".format(type(self.scanner).__name__))
+        networks = list(networks)
+        for network in networks:
+            if not callable(getattr(network, "getPrefix", None)):
+                raise TypeError("'{}' is not a network: pass what createNetwork returned, "
+                                "for example as150.getNetwork(\"net0\")".format(network))
+        if not networks:
+            raise ValueError("no network was given: the worm would have nowhere to look")
+        self.networks = networks
 
     def launchFrom(self, vnode):
         """The machine where the outbreak starts (patient zero)."""
@@ -113,19 +152,57 @@ class Worm(Service):
         super().render(emulator)
 
     def _aim(self, emulator):
-        """Aim the worm at every machine marked with the exploit's vulnerability."""
+        """Point the scanner somewhere, and give every machine it can reach
+        what a reached machine needs."""
+        for node in self._reach(emulator):
+            self._provide(node)
+
+    def _reach(self, emulator):
+        """Tell the scanner where to look. Returns the machines it can reach from there."""
+        if isinstance(self.scanner, ShuffleScanner):
+            return self._marked_machines(emulator)
+        return self._searched_machines(emulator)
+
+    def _marked_machines(self, emulator):
+        """The list scanner: every machine marked with the exploit's vulnerability."""
         wanted = getattr(type(self.exploit), "vulnerability", None)
         if wanted is None:
-            return                 # this exploit is not tied to a mark: the case says who to attack
+            return []                 # this exploit is not tied to a mark: the case says who to attack
         targets = marked_hosts(emulator, wanted)
         if not targets:
             raise ValueError(
                 "the worm's exploit fits the vulnerability '{}', but no machine is marked with it. "
                 "Install that vulnerability on machines first.".format(wanted))
-        for node in targets:
-            self._provide(node)
-        if isinstance(self.scanner, ShuffleScanner) and not self.scanner.targets:
+        if not self.scanner.targets:
             self.scanner.targets = [address_of(node) for node in targets]
+        return targets
+
+    def _searched_machines(self, emulator):
+        """The random scanner: the hosts of the named networks, written down as address ranges.
+
+        A build-time check comes with it: at least one of those hosts must
+        have the exploit's vulnerability, or the worm would search where it
+        can never get in.
+        """
+        if not self.networks:
+            raise ValueError(
+                "the worm looks for victims by inventing addresses, but it has no network to search. "
+                "Name them: worm.scan([...]) with the networks it should search. "
+                "(To attack a fixed list of machines instead, give scanner=ShuffleScanner([...]).)")
+        self.scanner.networks = [str(network.getPrefix()) for network in self.networks]
+        hosts = []
+        for network in self.networks:
+            for node in network.getAssociations():
+                if node.getRole() == NodeRole.Host and not any(node is seen for seen in hosts):
+                    hosts.append(node)          # routers are left out: nothing ever runs there
+        wanted = getattr(type(self.exploit), "vulnerability", None)
+        if wanted is not None:
+            marked = {id(node) for node in marked_hosts(emulator, wanted)}
+            if not any(id(node) in marked for node in hosts):
+                raise ValueError(
+                    "the worm searches its networks, but no machine in them has the vulnerability '{}'. "
+                    "Install that vulnerability on machines inside them first.".format(wanted))
+        return hosts
 
     def _provide(self, node):
         """Give a machine what the bundle and the payload need to run there.
@@ -140,9 +217,9 @@ class Worm(Service):
             software += [name for name in needs.get("software", []) if name not in software]
             build += [command for command in needs.get("build", []) if command not in build]
         for name in software:
-            node.addSoftware(name)
+            node.addSoftware(name)           # seedemu keeps each package once
         for command in build:
-            node.addBuildCommand(command)
+            add_build_command(node, command)  # the payload's tools may already be there: the operator's
 
     def _install(self, node):
         packages = []

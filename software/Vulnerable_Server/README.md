@@ -29,6 +29,10 @@ for victim in VICTIMS:
   vulnerable_hosts(emu, bof.name)      # the machines that have it
   ```
 
+  Marks are for build time. A worm reads them there to check where it can
+  get in; at run time it finds its victims by pinging (see
+  [Worm_Service](../Worm_Service/README.md)).
+
 - **A machine gets one vulnerability.** Machines may have different ones;
   two on the same machine are refused when the emulation is built.
 
@@ -79,9 +83,9 @@ machine it reaches. So an exploit is a small object:
 | It has | What it is for |
 | --- | --- |
 | `SLOT = "exploit"` | tells the worm which slot it fills |
-| `vulnerability` | the name of the vulnerability it fits. The worm attacks the machines marked with that name. |
+| `vulnerability` | the name of the vulnerability it fits. At build time, the worm's installer checks that the machines it can reach carry that mark. |
 | a constructor with plain arguments | each argument is kept in an attribute of the same name. That is how the exploit travels in the settings file. |
-| `break_in(target, bundle)` | gets into the machine at address `target` and hands over the worm's bundle. Returns `"arrived"`, `"already"` (the machine had it before) or `None` (it never answered). |
+| `break_in(target, bundle)` | gets into the machine at address `target` and hands over the worm's bundle. Returns `"arrived"`, `"already"` (the machine had it before), `"refused"` (the machine is up but has nothing to break into) or `None` (it never answered). |
 
 Three more are optional:
 
@@ -98,7 +102,8 @@ Three more are optional:
 | `worm.home` | the folder the worm lives in on this machine |
 | `worm.announce_port` | the UDP port that machines answer on |
 | `worm.my_ip_toward(target)` | our own address, as the target will see it |
-| `worm.exchange(ip, port, data, wait)` | send everything, close our side, then wait |
+| `worm.log(event, **fields)` | one line in the worm's log, which also prints it |
+| `worm.exchange(ip, port, data, wait)` | send everything, close our side, then wait. `False` when nobody listens on the port: a worm that looks for victims by pinging knocks on many closed doors |
 | `worm.deliver(ip, port, data)` | wait for a port to start listening, then send everything |
 | `worm.wait_answer(target)` | wait for the machine that was just attacked to answer |
 

@@ -27,8 +27,8 @@ from software.Ransomware_Service import service as ransom_service
 from software.Ransomware_Service.yom_ransomware import keys as ransom_keys
 from software.Vulnerable_Server.morris_bof.yom_morris_bof import MorrisBofExploit
 from software.Vulnerable_Server.morris_bof.yom_morris_bof import exploit as morris
-from software.Worm_Service import Pace, ShuffleScanner, Worm
-from software.Worm_Service.yom_worm import body, plugs
+from software.Worm_Service import Pace, RandomScanner, ShuffleScanner, Worm
+from software.Worm_Service.yom_worm import body, builtin, plugs
 from software.Worm_Service.yom_worm import engine as engine_module
 from software.Worm_Service.yom_worm.engine import Engine
 from software.Worm_Service.yom_worm.spec import SLOTS, describe
@@ -70,9 +70,10 @@ class ListScanner:
 class OneByOne:
     SLOT = "exploit"
 
-    def __init__(self, fail=(), refuse=(), measured=None):
+    def __init__(self, fail=(), refuse=(), turns_away=(), measured=None):
         self.fail = list(fail)
         self.refuse = list(refuse)
+        self.turns_away = list(turns_away)     # alive machines with nothing to break into
         # Stands for something patient zero measures before it attacks, such
         # as the addresses of `stack`: it has to travel inside the bundle.
         self.measured = measured
@@ -88,6 +89,8 @@ class OneByOne:
     def break_in(self, target, bundle):
         # Records whether the payload had finished its own work by then.
         self.hits.append((target, bundle, (self._worm.home / "payload-ran").exists()))
+        if target in self.turns_away:
+            return "refused"
         return None if target in self.fail else "arrived"
 
 
@@ -147,7 +150,7 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def make_home(tmp_path, entry=None, control=None, pace=None, payload=SLOW_MARKER):
+def make_home(tmp_path, entry=None, control=None, pace=None, payload=SLOW_MARKER, scanner=None):
     """A folder laid out like /opt/yom on patient zero, with stand-in parts."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "fake_parts").mkdir()
@@ -160,7 +163,7 @@ def make_home(tmp_path, entry=None, control=None, pace=None, payload=SLOW_MARKER
         (tmp_path / "fake_payload" / "label.json").write_text(json.dumps(payload))
         packages.append("fake_payload")
     manifest = {
-        "scanner": describe(FAKE.ListScanner(["a", "b", "c"])),
+        "scanner": describe(scanner or FAKE.ListScanner(["a", "b", "c"])),
         "exploit": describe(entry or FAKE.OneByOne()),
         "payload": {"folder": "fake_payload"} if payload is not None else None,
         "packages": packages,
@@ -234,6 +237,146 @@ def test_scanner_covers_everyone_in_a_new_order_each_pass():
     assert scanner.next_target() is not None             # and around again
 
 
+# ---- finding victims by ping: the random scanner ----
+
+#: Two addresses. On Linux both answer a ping, like any other 127 address.
+LOCAL = "127.0.0.0/30"
+
+
+def fake_ping(monkeypatch, scanner, alive):
+    """Stand in for the scanner's pings: the `alive` addresses answer.
+
+    Returns the rounds so far, each one the addresses that were pinged together.
+    """
+    rounds = []
+
+    def ping(addresses):
+        rounds.append(list(addresses))
+        return [address for address in addresses if address in alive]
+
+    monkeypatch.setattr(scanner, "_ping", ping)
+    return rounds
+
+
+def test_the_random_scanner_invents_every_address_once_and_only_inside_its_networks(monkeypatch):
+    scanner = RandomScanner(["10.150.0.0/29", "10.151.0.1/30"], tries=3)
+    rounds = fake_ping(monkeypatch, scanner, alive=set())
+    assert scanner.next_target() is None                # nobody answered: nobody to attack
+    invented = [address for round_ in rounds for address in round_]
+    # Six addresses in a /29 and two in a /30, each exactly once; never a
+    # network's own address, never its broadcast address.
+    assert sorted(invented) == ["10.150.0.{}".format(last) for last in range(1, 7)] + ["10.151.0.1", "10.151.0.2"]
+    assert [len(round_) for round_ in rounds] == [3, 3, 2]   # three at a time, fewer at the end
+
+
+def test_the_random_scanner_pings_many_at_once_until_someone_answers(monkeypatch):
+    scanner = RandomScanner(["10.150.0.0/24"])
+    rounds = fake_ping(monkeypatch, scanner, alive={"10.150.0.77"})
+    found = None
+    while found is None:                 # as the worm's loop does: ask again after a round that found nobody
+        found = scanner.next_target()
+    assert found == "10.150.0.77"
+    assert [len(round_) for round_ in rounds[:-1]] == [8] * (len(rounds) - 1)      # eight at a time, the default
+    assert "10.150.0.77" in rounds[-1]                       # ...and it went on until the round that found it
+    assert "10.150.0.77" not in [address for round_ in rounds[:-1] for address in round_]
+    scanner = RandomScanner(["10.150.0.0/24"], tries=32)     # the number is a setting
+    rounds = fake_ping(monkeypatch, scanner, alive=set())
+    scanner.next_target()
+    assert [len(round_) for round_ in rounds] == [32] * 7 + [30]   # the whole range, 254 addresses
+
+
+def test_the_random_scanner_keeps_what_answered_and_leaves_alone_what_is_finished(monkeypatch):
+    scanner = RandomScanner(["10.150.0.0/30"], tries=4)       # two addresses: .1 and .2
+    rounds = fake_ping(monkeypatch, scanner, alive={"10.150.0.1", "10.150.0.2"})
+    both = {scanner.next_target(), scanner.next_target()}
+    assert both == {"10.150.0.1", "10.150.0.2"}         # one round found both; they wait their turn
+    assert len(rounds) == 1
+    assert scanner.next_target() is None                # the range is used up: nobody new, ever
+
+    # A machine this copy is finished with is not even pinged any more.
+    scanner = RandomScanner(["10.150.0.0/30"], tries=4)
+    rounds = fake_ping(monkeypatch, scanner, alive={"10.150.0.1", "10.150.0.2"})
+    assert scanner.next_target(exclude={"10.150.0.1"}) == "10.150.0.2"
+    assert rounds[0] == ["10.150.0.2"]
+
+
+def test_the_random_scanner_hands_the_round_back_when_nobody_answers_for_a_long_time(monkeypatch):
+    """Looking where nobody is must not keep the worm from asking its control."""
+    scanner = RandomScanner(["10.150.0.0/24"])
+    rounds = fake_ping(monkeypatch, scanner, alive=set())
+    assert scanner.next_target() is None
+    assert len(rounds) == builtin.EMPTY_ROUNDS        # it pinged on for a while, then gave the round back
+    assert scanner.next_target() is None              # ...and a later call simply goes on where it was
+    invented = {address for round_ in rounds for address in round_}
+    assert len(invented) == 254                       # until the whole range was tried: every address once
+    before = len(rounds)
+    assert scanner.next_target() is None and len(rounds) == before     # from then on, nothing is pinged any more
+    # An answer one round before the limit counts: the round is not given up.
+    scanner = RandomScanner(["10.150.0.0/24"])
+    rounds = []
+    quiet_rounds = builtin.EMPTY_ROUNDS - 1
+
+    def ping(addresses):
+        rounds.append(list(addresses))
+        return addresses[:1] if len(rounds) > quiet_rounds else []     # from then on, the first one answers
+
+    monkeypatch.setattr(scanner, "_ping", ping)
+    assert scanner.next_target() == rounds[-1][0]
+    assert len(rounds) == quiet_rounds + 1
+
+
+def test_overlapping_ranges_are_one_range():
+    assert RandomScanner(["10.150.0.0/24", "10.150.0.0/16", "10.150.5.9/24"]).networks == ["10.150.0.0/16"]
+    assert RandomScanner().networks == []
+
+
+def test_the_random_scanner_refuses_what_it_cannot_use_with_a_clear_sentence():
+    with pytest.raises(TypeError, match="list of address ranges"):
+        RandomScanner("10.150.0.0/24")
+    with pytest.raises(ValueError, match="not an address range"):
+        RandomScanner(["10.150.0.0/33"])
+    with pytest.raises(ValueError, match="1 or more"):
+        RandomScanner(tries=0)
+
+
+def test_the_random_scanner_says_when_it_cannot_work_on_a_machine(monkeypatch):
+    scanner = RandomScanner(["10.150.0.0/24"])
+    monkeypatch.setattr(builtin.shutil, "which", lambda name: None)
+    assert any("ping" in problem for problem in scanner.check_host())
+    monkeypatch.setattr(builtin.shutil, "which", lambda name: "/usr/bin/ping")
+    assert scanner.check_host() == []
+    assert RandomScanner().check_host() == ["the worm has no network to search"]
+
+
+def test_the_random_scanner_rebuilds_from_plain_settings():
+    settings = describe(RandomScanner(["10.150.0.0/24", "10.151.0.0/24"], tries=8))
+    assert settings == {"type": "RandomScanner",
+                        "settings": {"networks": ["10.150.0.0/24", "10.151.0.0/24"], "tries": 8}}
+    rebuilt = plugs.build({("scanner", "RandomScanner"): RandomScanner}, "scanner", settings)
+    assert rebuilt.networks == settings["settings"]["networks"] and rebuilt.tries == 8
+
+
+needs_ping = pytest.mark.skipif(sys.platform != "linux" or shutil.which("ping") is None,
+                                reason="needs the ping program, and a loopback where 127.0.0.2 answers too")
+
+
+@needs_ping
+def test_the_random_scanner_with_the_real_ping():
+    started = time.monotonic()
+    scanner = RandomScanner(["127.9.9.0/30"])           # every 127 address answers on Linux
+    first = scanner.next_target()
+    assert first in {"127.9.9.1", "127.9.9.2"}
+    second = scanner.next_target(exclude={first})
+    assert {first, second} == {"127.9.9.1", "127.9.9.2"}
+    assert scanner.next_target(exclude={first, second}) is None
+    assert time.monotonic() - started < builtin.PING_SECONDS + 2
+    # Where nobody is, one round of pings costs about one second, and nobody is attacked.
+    scanner = RandomScanner(["10.255.255.0/30"], tries=4)
+    started = time.monotonic()
+    assert scanner.next_target() is None
+    assert time.monotonic() - started < builtin.PING_SECONDS + 2
+
+
 def test_worm_needs_an_exploit_and_checks_its_parts_at_once():
     with pytest.raises(ValueError, match="exploit"):
         Worm()
@@ -269,6 +412,44 @@ def test_a_machine_that_does_not_answer_is_tried_again_later(tmp_path):
     engine = Engine(home)
     engine.run("launch")
     assert engine.done == {"a", "c"}
+    tried = [record["target"] for record in events(home) if record["event"] == "attempt"]
+    assert tried.count("b") > 1
+
+
+def test_a_machine_that_turns_the_attack_away_is_attacked_once_and_the_worm_goes_on(tmp_path):
+    """A worm that invents addresses knocks on routers too: alive, but nothing to break into."""
+    home = make_home(tmp_path, entry=FAKE.OneByOne(turns_away=["b"]))
+    engine = Engine(home)
+    engine.run("launch")
+    tried = [record["target"] for record in events(home) if record["event"] == "attempt"]
+    assert tried.count("b") == 1 and set(tried) == {"a", "b", "c"}
+    assert engine.done == {"a", "b", "c"}
+    assert events(home)[-1]["reason"] == "time limit"        # the worm itself is unharmed
+
+
+def test_a_port_nobody_listens_on_is_no_disaster():
+    """What `cat badfile | nc -w3 ip port` does: nothing is sent, and that is that."""
+    engine = Engine(Path("."))
+    engine.pace = Pace()                                   # set by run(); here only the port is read
+    started = time.monotonic()
+    assert engine.exchange("127.0.0.1", free_port(), b"x", wait=3) is False
+    assert time.monotonic() - started < 2
+    exploit = MorrisBofExploit(port=free_port(), body_port=free_port(),
+                               ebp=MORRIS_CONSTANTS[0], buf=MORRIS_CONSTANTS[1])
+    exploit.prepare(engine)
+    assert exploit.break_in("127.0.0.1", b"not sent") == "refused"
+
+
+@needs_ping
+def test_the_loop_asks_the_random_scanner_who_is_next(tmp_path):
+    home = make_home(tmp_path, scanner=RandomScanner([LOCAL]),
+                     pace=dict(PACE, max_seconds=0.8, announce_port=free_udp_port()))
+    engine = Engine(home)
+    engine.run("launch")
+    assert engine.done == {"127.0.0.1", "127.0.0.2"}     # both answered the ping, both were attacked
+    order = kinds(home)
+    assert order.count("found") == 2 and order.index("found") < order.index("attempt")
+    assert all(record["result"] == "arrived" for record in events(home) if record["event"] == "attempt")
 
 
 def test_the_bundle_holds_the_parts_the_payload_and_the_settings(tmp_path):
@@ -544,6 +725,7 @@ def test_the_loader_finds_parts_by_name_and_says_when_one_is_missing(tmp_path):
     assert registry[("exploit", "OneByOne")].__name__ == "OneByOne"
     assert registry[("control", "Signal")].__name__ == "Signal"
     assert registry[("scanner", "ShuffleScanner")].__name__ == "ShuffleScanner"   # ships with the worm
+    assert registry[("scanner", "RandomScanner")].__name__ == "RandomScanner"     # and so does this one
     with pytest.raises(LookupError, match="shipped inside the bundle"):
         plugs.build(registry, "exploit", {"type": "NoSuchExploit", "settings": {}})
 
@@ -592,8 +774,15 @@ def stand_in_payload(where, needs=None):
                                                "build": ["pip3 install --break-system-packages eth-account==0.13.7"]}))
 
 
-def build(tmp_path, with_victims=True, payload=True, control=True, autostart=False):
-    """A lab as a case writes it: the real switch, the real vulnerability, a stand-in payload."""
+def build(tmp_path, with_victims=True, payload=True, control=True, autostart=False,
+          scan="net0", scanner=None):
+    """A lab as a case writes it: the real switch, the real vulnerability, a stand-in payload.
+
+    `scan` names the networks the worm searches (False: none, so scan() is
+    never called). `scanner` stands in for the worm's own default, the random
+    scanner. The lab has two networks: `net0`, where everything lives, and
+    `net1`, with one machine that has no vulnerability.
+    """
     from seedemu.core import Binding, Emulator, Filter
     from seedemu.layers import Base, Routing
     from software.Switch_Service import DnsSwitch
@@ -601,10 +790,11 @@ def build(tmp_path, with_victims=True, payload=True, control=True, autostart=Fal
 
     emu, base = Emulator(), Base()
     asn = base.createAutonomousSystem(158)
-    asn.createNetwork("net0")
-    asn.createRouter("router0").joinNetwork("net0")
-    hosts = {name: asn.createHost(name).joinNetwork("net0")
-             for name in ("victim1", "victim2", "patient-zero", "switch")}
+    networks = {name: asn.createNetwork(name) for name in ("net0", "net1")}
+    hosts = {"router0": asn.createRouter("router0").joinNetwork("net0").joinNetwork("net1")}
+    for name in ("victim1", "victim2", "patient-zero", "switch"):
+        hosts[name] = asn.createHost(name).joinNetwork("net0")
+    hosts["bystander"] = asn.createHost("bystander").joinNetwork("net1")
     emu.addLayer(base)
     emu.addLayer(Routing())
 
@@ -624,7 +814,10 @@ def build(tmp_path, with_victims=True, payload=True, control=True, autostart=Fal
     worm = Worm(exploit=bof.exploit(),
                 payload=stand_in_payload(tmp_path) if payload else None,
                 control=switch.reader() if control else None,
-                autostart=autostart)
+                autostart=autostart, scanner=scanner)
+    if scan:
+        names = [scan] if isinstance(scan, str) else list(scan)
+        worm.scan([networks[name] for name in names])
     emu.addLayer(worm)
     worm.launchFrom("patient-zero")
     emu.addBinding(Binding("patient-zero", filter=Filter(asn=158, nodeName="patient-zero")))
@@ -644,8 +837,9 @@ def staged_text(host):
     return {item.get()[0]: item.get()[1] for item in host.getFiles()}
 
 
-def test_the_installer_fills_in_what_nobody_should_have_to_type(tmp_path):
-    emu, hosts, switch, worm = build(tmp_path)
+def test_with_the_list_scanner_the_installer_fills_in_the_marked_machines(tmp_path):
+    """The list scanner is the option. Left empty, it is filled with every machine marked with the vulnerability."""
+    emu, hosts, switch, worm = build(tmp_path, scan=False, scanner=ShuffleScanner())
     emu.render()
 
     # Who to attack: exactly the machines that have the vulnerability, found by their mark.
@@ -655,6 +849,7 @@ def test_the_installer_fills_in_what_nobody_should_have_to_type(tmp_path):
     # Every machine that runs one of our commands can run Python.
     for name in ("patient-zero", "switch", "victim1", "victim2"):
         assert "python3" in hosts[name].getSoftware()
+    assert json.loads(staged_text(hosts["patient-zero"])["/opt/yom/worm.json"])["scanner"]["type"] == "ShuffleScanner"
 
 
 def test_the_worm_never_imports_another_piece():
@@ -679,6 +874,7 @@ def test_reached_machines_get_what_the_bundle_and_the_payload_need_and_nothing_m
         staged = staged_files(node)
         assert "/bof/server" in staged and "/bof/stack" in staged     # the vulnerability, from its own piece
         assert not any(path.startswith("/opt/yom") or path == "/usr/local/bin/worm" for path in staged)
+    assert "python3" not in hosts["bystander"].getSoftware()          # outside the searched network: left alone
 
 
 def test_patient_zero_gets_the_whole_worm(tmp_path):
@@ -704,8 +900,8 @@ def test_patient_zero_gets_the_whole_worm(tmp_path):
     assert settings["exploit"]["type"] == "MorrisBofExploit"
     assert settings["control"]["settings"]["server"] == address(hosts["switch"])
     assert settings["payload"] == {"folder": "yom_fake_payload"}
-    assert sorted(settings["scanner"]["settings"]["targets"]) == sorted(
-        [address(hosts["victim1"]), address(hosts["victim2"])])
+    assert settings["scanner"] == {"type": "RandomScanner",               # the default: it finds victims by itself
+                                   "settings": {"networks": ["10.158.0.0/24"], "tries": 8}}
     shipped = json.loads(staged_text(zero)["/opt/yom/yom_fake_payload/label.json"])
     assert shipped["start"] == "python3 run.py" and shipped["needs"]["software"] == ["python3-cryptography"]
 
@@ -716,8 +912,8 @@ def test_autostart_runs_the_worm_when_the_machine_boots(tmp_path):
     assert ("worm launch", True) in hosts["patient-zero"].getStartCommands()
 
 
-def test_the_installer_refuses_a_worm_whose_vulnerability_is_nowhere(tmp_path):
-    emu, _, _, _ = build(tmp_path, with_victims=False)
+def test_the_installer_refuses_a_list_scanner_whose_vulnerability_is_nowhere(tmp_path):
+    emu, _, _, _ = build(tmp_path, with_victims=False, scan=False, scanner=ShuffleScanner())
     with pytest.raises(ValueError, match="no machine is marked with it"):
         emu.render()
 
@@ -725,6 +921,55 @@ def test_the_installer_refuses_a_worm_whose_vulnerability_is_nowhere(tmp_path):
 def test_a_payload_must_be_a_folder_plus_a_label():
     with pytest.raises(TypeError, match="folder plus a label"):
         Worm(exploit=FAKE.OneByOne(), payload="yom_ransomware")
+
+
+# ---- the installer and the random scanner ----
+
+def test_the_installer_writes_the_searched_networks_into_the_worm_as_address_ranges(tmp_path):
+    emu, hosts, _, worm = build(tmp_path, scan=["net0", "net1"])
+    emu.render()
+    assert worm.scanner.networks == ["10.158.0.0/24", "10.158.1.0/24"]    # read off the emulation, never typed
+    settings = json.loads(staged_text(hosts["patient-zero"])["/opt/yom/worm.json"])
+    assert settings["scanner"] == {"type": "RandomScanner",
+                                   "settings": {"networks": ["10.158.0.0/24", "10.158.1.0/24"], "tries": 8}}
+
+
+def test_every_machine_of_the_searched_networks_can_run_the_bundle(tmp_path):
+    """The worm may break into any of them, marked or not, so each gets what a reached machine needs."""
+    emu, hosts, _, _ = build(tmp_path, scan=["net0", "net1"])
+    emu.render()
+    bystander = hosts["bystander"]
+    assert "python3" in bystander.getSoftware()                          # the bundle is Python
+    assert "python3-cryptography" in bystander.getSoftware()             # and what the payload asks for
+    assert not any(path.startswith("/opt/yom") for path in staged_files(bystander))   # still nothing of the worm
+    assert "python3" not in hosts["router0"].getSoftware()               # nothing ever runs on a router
+
+
+def test_the_installer_refuses_a_worm_that_has_no_network_to_search(tmp_path):
+    emu, _, _, _ = build(tmp_path, scan=False)
+    with pytest.raises(ValueError, match="no network to search"):
+        emu.render()
+
+
+def test_the_installer_refuses_networks_where_the_worm_could_never_get_in(tmp_path):
+    emu, _, _, _ = build(tmp_path, scan="net1")             # only the bystander lives there
+    with pytest.raises(ValueError, match="no machine in them has the vulnerability"):
+        emu.render()
+
+
+def test_scan_takes_networks_and_only_networks(tmp_path):
+    from seedemu.layers import Base
+
+    _, _, _, worm = build(tmp_path)
+    with pytest.raises(TypeError, match="is not a network"):
+        worm.scan(["10.158.0.0/24"])                        # an address typed by hand
+    with pytest.raises(TypeError, match="is not a network"):
+        worm.scan([Base().createAutonomousSystem(158)])     # a whole autonomous system is not a network either
+    with pytest.raises(ValueError, match="no network was given"):
+        worm.scan([])
+    listed = build(tmp_path, scan=False, scanner=ShuffleScanner())[3]
+    with pytest.raises(TypeError, match="attacks a list"):  # the list scanner has no networks to name
+        listed.scan([object()])
 
 
 def test_what_the_installer_writes_rebuilds_into_the_same_parts(tmp_path):
@@ -749,7 +994,7 @@ def test_what_the_installer_writes_rebuilds_into_the_same_parts(tmp_path):
         assert type(rebuilt).__name__ == manifest[slot]["type"]
         settings = manifest[slot]["settings"]
         assert {name: vars(rebuilt)[name] for name in settings} == settings
-    assert type(worm.scanner).__name__ == "ShuffleScanner"
+    assert type(worm.scanner).__name__ == "RandomScanner"
 
 
 # ---- the real exploit hands the real bundle to a machine ----
@@ -780,6 +1025,9 @@ def test_the_real_exploit_hands_the_real_bundle_to_a_machine(tmp_path, monkeypat
     badfile arrives, the test plays the shellcode and runs the command that
     is inside it. Everything else is real: the badfile, the bundle, the
     socket it travels through, and the answer that comes back.
+
+    On a machine with ASLR on, the addresses are given instead of measured
+    and the worm's check that refuses to launch there is stepped over.
     """
     if shutil.which("nc") is None:
         pytest.skip("this test needs netcat")
@@ -789,9 +1037,12 @@ def test_the_real_exploit_hands_the_real_bundle_to_a_machine(tmp_path, monkeypat
     shutil.copy(morris.ASSETS / "stack", probe)
     if morris.aslr_setting() == "0":
         exploit_part = MorrisBofExploit(probe_binary=str(probe), body_port=free_port())
-    else:                                   # this machine randomises addresses: skip the measuring
+    else:                                   # this machine randomises addresses: give them, skip the measuring
         exploit_part = MorrisBofExploit(ebp=MORRIS_CONSTANTS[0], buf=MORRIS_CONSTANTS[1], body_port=free_port())
-        monkeypatch.setattr(MorrisBofExploit, "check_host", lambda self: [])
+        # The worm refuses to launch where ASLR is on, and it loads the exploit's class from the
+        # bundle: patching the class this test imported does not reach it. The refusal is not what
+        # this test is about, so the check is stepped over; the wait for the switch machine stays.
+        monkeypatch.setattr(Engine, "_launch", lambda self: self._await_control())
     announce_port = free_udp_port()
     payload = payload_that("true")
     # As in a real lab, the machine that is attacked gets time to start listening and to answer.
@@ -825,6 +1076,7 @@ def test_the_real_exploit_hands_the_real_bundle_to_a_machine(tmp_path, monkeypat
         command = command.replace("/tmp/yomw", str(tmp_path / "yomw"))   # this machine is a temporary folder
         command = command.replace("python3 -m yom_worm run", "python3 -m fake_worm")
         victims.append(run_like_a_victim(command, tmp_path / "no-shell-setup"))
+        return True                           # the badfile was taken
 
     monkeypatch.setattr(Engine, "exchange", overflow)
     Engine(home).run("launch")
@@ -845,7 +1097,7 @@ def test_the_real_exploit_hands_the_real_bundle_to_a_machine(tmp_path, monkeypat
 
 # ---- the Internet Map ----
 
-def map_add_on(tmp_path, monkeypatch, restore_takes=0):
+def map_add_on(tmp_path, monkeypatch, restore_takes=0, flash_takes=0):
     """A stand-in for the map's add-on, strict like the real map's server.
 
     It records every action it is asked for, and it answers "ok" only when a
@@ -854,7 +1106,7 @@ def map_add_on(tmp_path, monkeypatch, restore_takes=0):
     """
     actions = tmp_path / "map-actions"
     hook = tmp_path / "submit_event.sh"
-    hook.write_text(HOOK_SCRIPT.format(actions, restore_takes))
+    hook.write_text(HOOK_SCRIPT.format(actions, restore_takes, flash_takes))
     monkeypatch.setattr(engine_module, "MAP_HOOK", str(hook))
     monkeypatch.setattr(engine_module, "MAP_FLASH_SECONDS", 0)
     return tmp_path / "map-actions"
@@ -870,8 +1122,10 @@ json=no
 echo "-a $action json=$json" >> {0}
 if [ "$json" = no ]; then echo '{{"ok":false}}'; exit 0; fi
 echo '{{"ok":true,"result":{{"currentFilter":"success"}}}}'
-case "$action" in restore) sleep {1};; esac
+case "$action" in flash) sleep {2};; restore) sleep {1};; esac
 """
+
+#: In HOOK_SCRIPT, `{2}` is how long a flash takes and `{1}` how long a restore.
 
 
 def arrived_home(tmp_path, control=None):
@@ -897,6 +1151,33 @@ def test_on_arrival_the_worm_tells_the_map_to_flash_and_highlight(tmp_path, monk
         "-a flash json=yes", "-a highlight json=yes"]     # a JSON body each time, as the map needs
     assert (tmp_path / "map-highlight.json").read_text() == '{"highlight": {"borderWidth": 4}}'
     assert [record for record in events(tmp_path) if record["event"] == "map"][0]["ok"] is True
+
+
+def test_a_flash_that_takes_time_still_leads_to_the_highlight(tmp_path, monkeypatch):
+    """A live run with sixty machines: each call to the map took three to four
+    seconds under the load, and the highlight was lost on 48 of them."""
+    actions = map_add_on(tmp_path, monkeypatch, flash_takes=3)
+    monkeypatch.setattr(engine_module, "MAP_CALL_SECONDS", 8)
+    monkeypatch.setenv("FROM", "127.0.0.1")
+    Engine(arrived_home(tmp_path)).run("run")
+    wait_until(lambda: [record for record in events(tmp_path) if record["event"] == "map"
+                        and record["action"] == "highlight"], seconds=10)
+    told = [(record["action"], record["ok"]) for record in events(tmp_path) if record["event"] == "map"]
+    assert ("flash", True) in told and ("highlight", True) in told
+    assert told.index(("flash", True)) < told.index(("highlight", True))     # the slow flash did not cost the highlight
+
+
+def test_a_call_to_the_map_that_hangs_is_given_up_on_its_own(tmp_path, monkeypatch):
+    """One call gets one time limit: a flash that never answers is reported, and the highlight still goes out."""
+    actions = map_add_on(tmp_path, monkeypatch, flash_takes=6)
+    monkeypatch.setattr(engine_module, "MAP_CALL_SECONDS", 1)
+    monkeypatch.setenv("FROM", "127.0.0.1")
+    Engine(arrived_home(tmp_path)).run("run")
+    wait_until(lambda: [record for record in events(tmp_path) if record["event"] == "map"
+                        and record["action"] == "highlight"], seconds=10)
+    told = [(record["action"], record["ok"]) for record in events(tmp_path) if record["event"] == "map"]
+    assert told.index(("flash", False)) < told.index(("highlight", True))
+    assert "-a highlight json=yes" in actions.read_text().splitlines()
 
 
 def test_a_halted_worm_is_taken_off_the_map(tmp_path, monkeypatch):
@@ -946,7 +1227,7 @@ def test_the_worm_believes_the_map_s_own_answer_not_the_add_on_s_exit_code(tmp_p
     error: the add-on ends well whenever the map answered at all."""
     actions = map_add_on(tmp_path, monkeypatch)
     hook = tmp_path / "submit_event.sh"
-    hook.write_text(HOOK_SCRIPT.replace('"ok":true', '"ok":false').format(actions, 0))
+    hook.write_text(HOOK_SCRIPT.replace('"ok":true', '"ok":false').format(actions, 0, 0))
     monkeypatch.setenv("FROM", "127.0.0.1")
     home = arrived_home(tmp_path)
     Engine(home).run("run")

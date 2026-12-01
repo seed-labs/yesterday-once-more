@@ -39,9 +39,14 @@ ARRIVE = "run"
 #: The Internet Map's add-on, if the lab has the map and the add-on is
 #: installed. It is the same hook the Morris worm example uses.
 MAP_HOOK = "/map-plugins/submit_event.sh"
-MAP_FLASH_SECONDS = 5
-#: Never let a call to the map hold the worm up for longer than this.
-MAP_CALL_SECONDS = 8
+#: How long a machine blinks before it is only highlighted. The map's page
+#: redraws at every blink of every machine: five seconds each made it
+#: sluggish while sixty machines were infected in two minutes.
+MAP_FLASH_SECONDS = 1.5
+#: Never let one call to the map hold the worm up for longer than this. The
+#: map answers in under a second when the lab is quiet, and took up to eleven
+#: seconds in a live run while sixty machines told it that they are infected.
+MAP_CALL_SECONDS = 30
 #: The map's server reads a JSON body for "flash" and "highlight", and fails
 #: with an internal error when there is none. The add-on sends a body only
 #: when it is given a style file, so the worm always gives it one.
@@ -54,7 +59,7 @@ class Engine:
         #: patient zero, /tmp/yomw on a machine the bundle landed on.
         self.home = Path(home) if home else Path(__file__).resolve().parent.parent
         self.log = make_logger(self.home)
-        self.done = set()                  # machines that answered us
+        self.done = set()                  # machines this copy is finished with (see the loop)
         self.shown_on_map = False           # true once this machine flashed on the map
         self.started = time.monotonic()
 
@@ -70,20 +75,26 @@ class Engine:
             probe.connect((target, self.announce_port))     # sends nothing; picks our address
             return probe.getsockname()[0]
 
-    def exchange(self, ip, port, data, wait):
+    def exchange(self, ip, port, data, wait) -> bool:
         """Send, close our side, then wait for the other side.
 
-        This is what `cat badfile | nc -w3 ip port` does.
+        This is what `cat badfile | nc -w3 ip port` does. And as with nc, a
+        port nobody listens on is no error: nothing is sent, and False comes
+        back. (A worm that invents addresses knocks on many closed doors.)
         """
-        with socket.create_connection((ip, port), timeout=5) as sock:
-            sock.sendall(data)
-            sock.shutdown(socket.SHUT_WR)
-            sock.settimeout(wait)
-            try:
-                while sock.recv(4096):
-                    pass
-            except OSError:
-                pass                       # the other side kept the line: give up after `wait`
+        try:
+            with socket.create_connection((ip, port), timeout=5) as sock:
+                sock.sendall(data)
+                sock.shutdown(socket.SHUT_WR)
+                sock.settimeout(wait)
+                try:
+                    while sock.recv(4096):
+                        pass
+                except OSError:
+                    pass                   # the other side kept the line: give up after `wait`
+        except OSError:
+            return False                   # nobody listens there, or the machine cannot be reached
+        return True
 
     def deliver(self, ip, port, data) -> bool:
         """Wait for a port to start listening, then send everything to it."""
@@ -220,28 +231,30 @@ class Engine:
         """Show this machine on the Internet Map: flash, highlight or restore.
 
         Does nothing on a lab without the map, or without its add-on. The
-        flash-and-highlight takes five seconds, so it runs in the background
-        and never slows the worm down.
+        flash-and-highlight takes a few seconds, so it runs in the
+        background and never slows the worm down. Every call to the map has
+        its own time: one slow call must not cost this machine its highlight.
         """
         if not os.path.exists(MAP_HOOK):
             return
-        command = "bash {} -a {} -s {}".format(MAP_HOOK, action, self._map_style(action))
-        if then:
-            command += " && sleep {} && bash {} -a {} -s {}".format(
-                MAP_FLASH_SECONDS, MAP_HOOK, then, self._map_style(then))
 
-        def tell():
+        def call(what):
             started = time.monotonic()
             try:
-                done = subprocess.run(command, shell=True, capture_output=True,
-                                       timeout=MAP_CALL_SECONDS)
+                done = subprocess.run("bash {} -a {} -s {}".format(MAP_HOOK, what, self._map_style(what)),
+                                      shell=True, capture_output=True, timeout=MAP_CALL_SECONDS)
                 # The add-on ends well whenever the map answered, even with
                 # "no". So the map's own word is read, not the exit code.
                 answered = '"ok":true' in done.stdout.decode(errors="replace")
-                self.log("map", action=action, ok=answered,
-                         seconds=round(time.monotonic() - started, 1))
+                self.log("map", action=what, ok=answered, seconds=round(time.monotonic() - started, 1))
             except (OSError, subprocess.SubprocessError) as error:
-                self.log("map", action=action, ok=False, error=str(error))
+                self.log("map", action=what, ok=False, error=str(error))
+
+        def tell():
+            call(action)
+            if then:
+                time.sleep(MAP_FLASH_SECONDS)
+                call(then)
 
         if wait:
             tell()
@@ -303,11 +316,13 @@ class Engine:
                     self._paused = False
             target = self.scanner.next_target(self.done)
             if target is None:
-                time.sleep(self.pace.attempt_delay)   # tried everyone: stay, and keep obeying the switch
+                time.sleep(self.pace.attempt_delay)   # nobody this round, or tried everyone: wait, keep obeying the switch
                 continue
             answer = self.exploit.break_in(target, self.body)
             self.log("attempt", target=target, result=answer)
             if answer:
+                # Took the bundle, had it already, or turned it away: this
+                # copy is finished with that machine either way.
                 self.done.add(target)
             time.sleep(self.pace.attempt_delay)
 

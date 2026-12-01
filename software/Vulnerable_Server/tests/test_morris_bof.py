@@ -202,6 +202,7 @@ class FakeWorm:
 
     def exchange(self, ip, port, data, wait):
         self.sent.append((ip, port, data))
+        return True                             # the machine took the badfile
 
     def deliver(self, ip, port, data):
         self.sent.append((ip, port, data))
@@ -233,6 +234,16 @@ def test_break_in_reports_a_machine_that_never_listens():
     part = MorrisBofExploit(ebp=1, buf=1)
     part.prepare(worm)
     assert part.break_in("10.0.0.9", b"BUNDLE") is None
+
+
+def test_break_in_says_refused_when_nothing_listens_on_the_port():
+    """A router answers a ping too. The exploit must say so, not crash the worm."""
+    worm = FakeWorm()
+    worm.exchange = lambda ip, port, data, wait: False
+    part = MorrisBofExploit(ebp=MORRIS_CONSTANTS[0], buf=MORRIS_CONSTANTS[1])
+    part.prepare(worm)
+    assert part.break_in("10.0.0.9", b"BUNDLE") == "refused"
+    assert worm.sent == []                       # and no bundle was pushed after it
 
 
 def test_break_in_refuses_to_guess_the_addresses():
