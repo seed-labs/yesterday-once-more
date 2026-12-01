@@ -179,13 +179,20 @@ def test_control_an_absent_name_means_run_and_a_silent_switch_is_no_go():
 
 # ---- the instructor's tool ----
 
-def run_tool(monkeypatch, tmp_path, settings):
+def run_tool(monkeypatch, tmp_path, settings, describes=True):
+    """Run the tool against a fake nsupdate that notes its scripts down.
+
+    With `describes` false, the line the tool prints after a change is not
+    looked up on a name server: the test only wants the scripts.
+    """
     scripts = []
     done = type("Done", (), {"returncode": 0, "stdout": "", "stderr": ""})()
     monkeypatch.setattr("subprocess.run", lambda args, **kw: scripts.append(kw["input"]) or done)
     path = tmp_path / "switch.json"
     path.write_text(json.dumps(settings))
     monkeypatch.setattr(tool, "SETTINGS", path)
+    if not describes:
+        monkeypatch.setattr(tool, "describe", lambda settings: "{}: described".format(settings["domain"]))
     return scripts
 
 
@@ -193,10 +200,12 @@ SETTINGS = {"mode": "killswitch", "domain": "www.example.com", "zone": "example.
             "server": "10.0.0.5", "port": 53}
 
 
-def test_killswitch_the_tool_registers_and_unregisters_the_domain(monkeypatch, tmp_path):
-    scripts = run_tool(monkeypatch, tmp_path, SETTINGS)
+def test_killswitch_the_tool_registers_and_unregisters_the_domain(monkeypatch, tmp_path, capsys):
+    scripts = run_tool(monkeypatch, tmp_path, SETTINGS, describes=False)
     assert tool.main(["register"]) == 0
     assert tool.main(["unregister"]) == 0
+    # nsupdate prints nothing, so the tool says itself what the record is now.
+    assert capsys.readouterr().out.count("www.example.com: described") == 2
     assert scripts == [
         "server 10.0.0.5\nzone example.com.\nupdate delete www.example.com A\n"
         "update add www.example.com 5 A 10.0.0.5\nsend\n",           # registered: points at the switch machine
@@ -205,7 +214,8 @@ def test_killswitch_the_tool_registers_and_unregisters_the_domain(monkeypatch, t
 
 
 def test_control_the_tool_writes_the_command_into_the_record(monkeypatch, tmp_path):
-    scripts = run_tool(monkeypatch, tmp_path, dict(SETTINGS, mode="control", domain=CONTROL_NAME, zone="com."))
+    scripts = run_tool(monkeypatch, tmp_path, dict(SETTINGS, mode="control", domain=CONTROL_NAME, zone="com."),
+                       describes=False)
     assert [tool.main([verb]) for verb in ("run", "pause", "stop")] == [0, 0, 0]
     assert scripts == [
         "server 10.0.0.5\nzone com.\nupdate delete worm.com A\nupdate add worm.com 5 A 0.0.0.0\nsend\n",

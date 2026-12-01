@@ -97,6 +97,14 @@ docker compose exec <switch container> switch status
 docker compose exec <switch container> switch register     # every worm stops
 ```
 
+Each command then says what the record is and what a worm concludes from
+it:
+
+```text
+www.wannacry.com: not registered, so nothing answers; the worm runs
+www.wannacry.com: registered at 10.181.0.71; the worm stops
+```
+
 ## Tests
 
 From the repository root: `python -m pytest`. They need no Docker: a small

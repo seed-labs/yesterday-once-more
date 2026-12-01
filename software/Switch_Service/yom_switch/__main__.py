@@ -87,7 +87,10 @@ def main(argv) -> int:
         value = settings["server"]             # the domain points at the switch machine
     else:
         value = ADDRESSES[verb]                # the Morris worm's encoding
-    return update(settings, value)
+    code = update(settings, value)
+    if code == 0:
+        print(describe(settings))             # say what changed: nsupdate itself prints nothing
+    return code
 
 
 if __name__ == "__main__":
